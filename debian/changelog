@@ -1,0 +1,6 @@
+osmo-banc-build (0.1) noble; urgency=medium
+
+  * First package: the module build, taken out of osmo-operator (ac030f6) on 2026-12-07.
+    Installed into /opt/GSM/build. packaging/ppa.sh rewrites this entry from git at each upload.
+
+ -- bbaranoff <bastienbaranoff@hotmail.fr>  Mon, 07 Dec 2026 09:30:00 +0000

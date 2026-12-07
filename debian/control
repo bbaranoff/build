@@ -1,0 +1,15 @@
+Source: osmo-banc-build
+Section: net
+Priority: optional
+Maintainer: bbaranoff <bastienbaranoff@hotmail.fr>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+Homepage: https://github.com/bbaranoff/build
+Rules-Requires-Root: no
+
+Package: osmo-banc-build
+Architecture: all
+Depends: ${misc:Depends}, bash, python3
+Description: GSM bench module build: the ways to build the bench: ISO, Docker, Armbian, Kconfig, native install
+ A logical module of the GSM bench, taken out of osmo-operator. Its files are
+ installed as they are into /opt/GSM/build.

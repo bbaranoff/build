@@ -1,0 +1,28 @@
+# MODULES - the modules of the bench that modules-install handles: one per line, the name of the module.
+# The package is osmo-banc-<module>, its repository github.com/bbaranoff/<module>, its files in /opt/GSM/<module>.
+4g
+build
+capture
+ciphering
+desktop
+doc
+dongle
+fft
+fleet
+gapk
+gprs
+ism
+lora-link
+magnetite
+node
+ofono
+perf
+rescue
+scheduler
+security
+sim
+sms
+ss7
+transceiver
+wan
+wireguard

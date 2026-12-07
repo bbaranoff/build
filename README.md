@@ -8,21 +8,51 @@ One module per function of the bench; each configuration and each script lives i
 
 Made of: live-build, BuildKit, Armbian, Kconfig.
 
+## Install
+
+The package `osmo-banc-build` puts this tree, as it is, into **`/opt/GSM/build`** (the name of the module, as every
+module of the bench: `/opt/GSM/operator`, `/opt/GSM/pbx`, ...).
+
+```sh
+sudo apt install -y dpkg-dev debhelper
+make -f Makefile.deb deb                       # dist/osmo-banc-build_*.deb
+sudo apt install ./dist/osmo-banc-build_*.deb
+```
+
+From the [build](https://github.com/bbaranoff/build) module, for all the modules at once: `modules-install deb` (ready-made
+packages) or `modules-install source` (clones each module and builds its package here, as the PPA would).
+
+## modules-install: all the modules, by packages or from the sources
+
+Two ways that give the same packages (`./modules-install --help`):
+
+```sh
+sudo ./modules-install deb                 # ready-made packages, from the PPA (ppa:pl4ystore/ppa)
+sudo ./modules-install source              # git clone of each module, make deb there, install what was built
+sudo ./modules-install source wireguard    # one module
+./modules-install list                     # installed or not, version, /opt/GSM/<module>
+```
+
+`MODULES` lists the modules (one per line): package `osmo-banc-<module>`, repository
+`github.com/bbaranoff/<module>`, files in `/opt/GSM/<module>`. `--dry-run` shows the steps. As long as a module is
+not published by the PPA, `deb` names it and installs nothing: `source` is the way.
+
 ## State
 
-**First step of the split: the files, as they are.** Copied unchanged from osmo-operator at commit `ac030f6`
-(2026-12-04), at the same paths. Nothing is rewired yet: the scripts still expect the osmo-operator tree
-(`/opt/GSM/osmo-operator`, its `lib/`, its `configs/`), there is no `debian/` and no package. osmo-operator itself
-is untouched and remains the reference until the module is packaged and in `osmo-operator-full`.
+**First step of the split: the files, as they are, and their package.** Copied unchanged from osmo-operator at
+commit `ac030f6` (2026-12-04), at the same paths under the module. **Nothing is rewired yet**: the scripts still
+expect the osmo-operator tree (`/opt/GSM/osmo-operator`, its `lib/`, its `configs/`); the package only declares
+`bash` and `python3` as dependencies. osmo-operator itself is untouched and remains the reference until the
+module runs from `/opt/GSM/build` and is in `osmo-operator-full`.
 
-To do: paths and dependencies on the other modules, `debian/` (arch all, `/opt/GSM/build`), `make deb`, the PPA.
+To do: paths and dependencies on the other modules, real `Depends`, commands in `/usr/bin`, the PPA.
 
 **`dot-github/` is osmo-operator's `.github/`, renamed on purpose:** under its real name the workflows (ISO, Docker
 images, releases) would run in this repository at every push. Rename it back when the module is ready to build.
 
-## Files (208)
+## Files (210, from osmo-operator; `modules-install` and `MODULES` are new here)
 
-| file | from osmo-operator |
+| file | in osmo-operator |
 |---|---|
 | `.cache/freecalypso/.gitkeep` | same path |
 | `.deb-cache/.keep` | same path |
@@ -49,7 +79,9 @@ images, releases) would run in this repository at every push. Rename it back whe
 | `Dockerfile.lite` | same path |
 | `Dockerfile.run` | same path |
 | `Kconfig` | same path |
+| `LICENSE` | same path |
 | `Makefile` | same path |
+| `README.md` | same path |
 | `armbian/build-armbian.sh` | same path |
 | `armbian/userpatches/customize-image.sh` | same path |
 | `build-iso.sh` | same path |

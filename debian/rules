@@ -1,0 +1,20 @@
+#!/usr/bin/make -f
+# osmo-banc-build: the tree of the module as is, into /opt/GSM/build. Nothing to build.
+DEST := debian/osmo-banc-build/opt/GSM/build
+
+%:
+	dh $@
+
+override_dh_auto_clean override_dh_auto_build override_dh_auto_test:
+	@:
+
+# the files are scripts and data of the bench, not programs to strip, compress or scan
+override_dh_strip override_dh_dwz override_dh_shlibdeps override_dh_strip_nondeterminism override_dh_compress:
+	@:
+
+override_dh_fixperms:
+	dh_fixperms -X/opt/GSM/build/
+
+override_dh_auto_install:
+	install -d $(DEST)
+	tar --exclude=./debian --exclude=./dist --exclude=./.git --exclude=./.gitignore --exclude=./Makefile.deb -cf - . | tar -C $(DEST) -xf -

@@ -1,0 +1,88 @@
+#!/bin/bash
+# modules-install - install the modules of the GSM bench, two ways that give the SAME packages:
+#
+#   sudo ./modules-install deb [module ...]
+#        Ready-made packages: apt installs osmo-banc-<module> from the PPA (ppa:pl4ystore/ppa, added
+#        if it is missing). Nothing is built. A module that the PPA does not publish yet is named,
+#        and nothing is installed: use « source » for it.
+#
+#   sudo ./modules-install source [--src DIR] [module ...]
+#        From the sources, as if the packages were being made: for each module, git clone (or pull)
+#        of its repository into DIR, « make deb » there (dpkg-buildpackage, the recipe of the PPA),
+#        then apt installs the .deb just built. Needs git, dpkg-dev, debhelper (installed if missing).
+#
+#   ./modules-install list            each module: installed or not, version, where its files are
+#   ./modules-install --help          this text
+#
+# No module named: all those of the file MODULES, next to this command.
+# --dry-run (with deb or source): shows the steps, does nothing.
+# DIR: default /usr/local/src/osmo-banc - the place of sources built on this machine; NOT
+# /opt/GSM/<module>, where the packages put their own files (a package refuses to install over a clone).
+# MODULES_URL: where the repositories are (default https://github.com/bbaranoff); a private repository
+# needs your git credentials there (gh auth setup-git), or MODULES_URL=file:///path/to/local/clones.
+set -euo pipefail
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"; HERE="$(dirname "$SELF")"
+PPA_ID="ppa:pl4ystore/ppa"; PPA_URI="ppa.launchpadcontent.net/pl4ystore/ppa"
+URL="${MODULES_URL:-https://github.com/bbaranoff}"; DIR=/usr/local/src/osmo-banc; DRY=0
+aide() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"; }
+tous() { grep -vE '^\s*(#|$)' "$HERE/MODULES"; }
+faire() { printf '  + %s\n' "$*"; [ "$DRY" = 1 ] || "$@"; }
+etape() { printf '\n== %s\n' "$*"; }
+root() { [ "$DRY" = 1 ] || [ "$(id -u)" = 0 ] || { echo "modules-install $1: run it as root (it installs packages): sudo $0 $*" >&2; exit 1; }; }
+
+cmd="${1:-}"; [ $# -gt 0 ] && shift
+MODS=()
+while [ $# -gt 0 ]; do case "$1" in
+    --dry-run) DRY=1 ;; --src) DIR="${2:?--src DIR}"; shift ;;
+    -h|--help) aide; exit 0 ;;
+    -*) echo "modules-install: unknown option $1 (--help)" >&2; exit 2 ;;
+    *) grep -qxF "$1" <(tous) || { echo "modules-install: « $1 » is not a module of MODULES" >&2; exit 2; }; MODS+=("$1") ;;
+esac; shift; done
+[ ${#MODS[@]} -gt 0 ] || mapfile -t MODS < <(tous)
+
+case "$cmd" in
+list)
+    printf '%-14s %-24s %-34s %s\n' module package version files
+    for m in "${MODS[@]}"; do
+        v="$(dpkg-query -W -f '${Version}' "osmo-banc-$m" 2>/dev/null || true)"
+        printf '%-14s %-24s %-34s %s\n' "$m" "osmo-banc-$m" "${v:--}" "$([ -d "/opt/GSM/$m" ] && echo "/opt/GSM/$m" || echo -)"
+    done ;;
+deb)
+    root deb "${MODS[@]}"
+    etape "the PPA"
+    if grep -rqsF "$PPA_URI" /etc/apt/sources.list /etc/apt/sources.list.d/; then echo "  already there"
+    else faire add-apt-repository -y "$PPA_ID"; fi
+    faire apt-get update
+    etape "the packages"
+    absents=()
+    for m in "${MODS[@]}"; do
+        [ -n "$(apt-cache policy "osmo-banc-$m" 2>/dev/null | awk '/Candidat|Candidate/ && $2 != "(none)" && $2 != "(aucun)" {print $2}')" ] || absents+=("$m")
+    done
+    if [ ${#absents[@]} -gt 0 ] && [ "$DRY" = 0 ]; then
+        echo "modules-install deb: not published by the PPA yet: ${absents[*]}" >&2
+        echo "  nothing installed. From the sources: sudo $0 source ${absents[*]}" >&2; exit 1
+    fi
+    [ ${#absents[@]} -eq 0 ] || echo "  (not published by the PPA yet: ${absents[*]})"
+    faire apt-get install -y "${MODS[@]/#/osmo-banc-}" ;;
+source)
+    root source "${MODS[@]}"
+    etape "what building a package needs"
+    manque=(); for p in git dpkg-dev debhelper; do dpkg-query -W -f '${Status}' "$p" 2>/dev/null | grep -q "ok installed" || manque+=("$p"); done
+    if [ ${#manque[@]} -gt 0 ]; then faire apt-get install -y "${manque[@]}"; else echo "  already there"; fi
+    faire install -d "$DIR"
+    debs=()
+    for m in "${MODS[@]}"; do
+        etape "$m"
+        if [ -d "$DIR/$m/.git" ]; then faire git -C "$DIR/$m" pull --ff-only
+        else faire git clone "$URL/$m" "$DIR/$m"; fi
+        mk=Makefile; [ -f "$DIR/$m/Makefile.deb" ] && mk=Makefile.deb
+        faire rm -rf "$DIR/$m/dist"
+        faire make -C "$DIR/$m" -f "$mk" deb
+        if [ "$DRY" = 1 ]; then debs+=("$DIR/$m/dist/osmo-banc-${m}_<version>_all.deb")
+        else debs+=("$(ls "$DIR/$m"/dist/osmo-banc-"$m"_*.deb | tail -1)"); fi
+    done
+    etape "install"
+    faire apt-get install -y "${debs[@]}" ;;
+""|-h|--help) aide ;;
+*) echo "modules-install: unknown command « $cmd » (--help)" >&2; exit 2 ;;
+esac
