@@ -1,0 +1,13 @@
+# osmo-install.desktop - launcher: install osmo-operator (the GSM/EGPRS bench)
+# to disk from the live ISO. Runs /usr/local/bin/osmo-install (Calamares).
+[Desktop Entry]
+Type=Application
+Name=Installer osmo-operator
+Name[fr]=Installer osmo-operator
+Comment=Installer le banc GSM/EGPRS sur le disque
+Comment[fr]=Installer le banc GSM/EGPRS sur le disque
+Exec=/usr/local/bin/osmo-install
+Icon=drive-harddisk
+Terminal=false
+Categories=System;
+Keywords=install;installer;calamares;

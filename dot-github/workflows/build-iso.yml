@@ -1,0 +1,679 @@
+name: Build ISO
+
+# Trois images, une seule chaine :
+#   interstp.iso            le hub SS7 (PC 0.0.0), aucun operateur
+#   osmo-operator.iso       un noeud - UNE image pour les 9 : le numero se
+#                           choisit au demarrage (start-native.sh --node N)
+#   osmo-operator-lite.iso  le meme noeud, construit depuis l'image d'execution
+#                           elaguee (Dockerfile.lite) : les ateliers de
+#                           compilation de /opt/GSM ne partent pas dans le
+#                           squashfs. Ce qui tourne est identique.
+#
+# Les trois dans UN SEUL job, et dans cet ordre : la lite se greffe sur l'image
+# osmocom-run que la passe operateur vient de construire. Dans un job separe, le
+# runner repartirait de zero - deux heures de compilation pour le meme resultat.
+#
+# --kb=us : build-iso.sh pose sa question du clavier AU DEBUT. Sans terminal il
+# prend deja son defaut sans attendre - le job ne peut pas se bloquer dessus -
+# mais on l'ecrit pour que l'image de CI ne dependent pas de ce defaut.
+
+on:
+  push:
+    # [2026-10-01] "v*" et pas "v*.*.*" : les versions du depot s ecrivent
+    # v0.1-6 (UN point) - l ancien motif ne declenchait jamais sur leur push.
+    tags: ["v*", "iso-*"]
+  workflow_dispatch:
+    inputs:
+      # [2026-12-02] Les options choisies se lisent dans le nom du run (run-name
+      # plus bas) : « Build ISO v0.2-2 · all-no-cache-phosh-build-docker ».
+      # [2026-10-18] Version de la release, en entree : on la choisit au lancement
+      # au lieu de modifier le workflow. [2026-11-24] Defaut : v0.2 (racine en
+      # lecture seule, /home LUKS2, validation a l extinction, boite noire).
+      # [2026-12-02] Defaut : v0.2-2 (mode utilisateur smartphone / bureau XFCE,
+      # telephone en lecture seule, Plymouth « travelling », WireGuard par
+      # invitation, firmware seul et telephones ajoutes depuis osmo-gtk).
+      # [2026-11-26] v0.2-1 (swap par defaut, ecran bleu en persistant,
+      # verrou de la boite, NTP facultatif, cle de secours).
+      version:
+        description: "Release tag (v0.2-2)"
+        type: string
+        default: "v0.2-2"
+      release:
+        description: "Create GitHub Release"
+        type: boolean
+        default: true
+      no_cache:
+        description: "Rebuild Docker images without cache (--no-cache)"
+        type: boolean
+        default: true
+      build_docker:
+        description: "Construire l'image de base ici, au lieu de la tirer de GHCR (--build-docker)"
+        type: boolean
+        default: false
+      mode:
+        description: "Quelles images construire"
+        type: choice
+        default: all
+        options:
+          - all       # les quatre en une passe
+          - stp       # le hub SS7 seul (interstp.iso)
+          - base      # le noeud complet (osmo-operator.iso)
+          - lite      # le noeud sans les ateliers (osmo-operator-lite.iso)
+          - desktop   # le noeud avec GNOME (osmo-operator-desktop.iso)
+      pmos_image:
+        description: "Embed the postmarketOS VM image in the DESKTOP ISO only (~1.7 GB, from the pmos-image release)"
+        type: boolean
+        default: false
+      pmos_xfce:
+        description: "Embed ALSO the postmarketOS XFCE desktop image in the DESKTOP ISO (qemu-amd64-xfce4.img.zst, from the pmos-image release - built by build-pmos-image.yml)"
+        type: boolean
+        default: false
+      fast:
+        description: "Image --fast : .deb publies (qosmo, c54x_exe, gr-gsm, GNU Radio, firmware) et pile Osmocom OBS au lieu de compiler - tiree de GHCR (docker-fast.yml : fast-<empreinte>, puis fast), sinon construite ici"
+        type: boolean
+        default: false
+      smoke_test:
+        description: "Test de demarrage des ISO dans QEMU avant publication"
+        type: boolean
+        default: true
+
+# Nom du run : la version, puis le mode et les options cochees, dans l ordre
+# du formulaire. Les options a leur defaut « oui » (smoke_test, release) ne
+# s affichent que decochees (no-smoke, no-release). Sur un push de tag : le tag.
+run-name: >-
+  ${{ github.event_name != 'workflow_dispatch'
+      && format('Build ISO {0}', github.ref_name)
+      || format('Build ISO {0} · {1}{2}{3}{4}{5}{6}{7}{8}',
+           inputs.version,
+           inputs.mode,
+           inputs.no_cache && '-no-cache' || '',
+           inputs.pmos_image && '-phosh' || '',
+           inputs.pmos_xfce && '-xfce' || '',
+           inputs.build_docker && '-build-docker' || '',
+           inputs.fast && '-fast' || '',
+           !inputs.smoke_test && '-no-smoke' || '',
+           !inputs.release && '-no-release' || '') }}
+
+# Un seul build d'ISO a la fois par ref : deux runs paralleles publieraient
+# sur la meme release. Pas d'annulation (un run fait plus d'une heure).
+concurrency:
+  group: build-iso-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ── Pre-vol : quelques minutes, sans chroot, AVANT les heures de build ─────
+  # Ce qui faisait echouer le build au bout d'une heure ou deux - un depot
+  # injoignable, une cle de depot expiree, une faute de shell dans un module -
+  # se voit ici en deux minutes.
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # Le depot Ubuntu est BLOQUANT : sans lui, pas d'ISO. Les autres servent
+      # des composants optionnels (iso_modules/components.conf) ou des modules
+      # qui savent s'en passer : signales seulement.
+      - name: Depots externes joignables
+        run: |
+          joint() { curl -fsS -o /dev/null -L -r 0-0 --retry 2 --retry-delay 5 --max-time 30 "$1"; }
+          ko=0
+          for u in http://archive.ubuntu.com/ubuntu/dists/noble/InRelease; do
+            if joint "$u"; then echo "ok        $u"; else echo "::error::depot injoignable (bloquant) : $u"; ko=1; fi
+          done
+          for u in https://deb.nodesource.com/node_22.x/dists/nodistro/InRelease \
+                   https://repo.mongodb.org/apt/ubuntu/dists/noble/mongodb-org/8.0/Release \
+                   https://packages.mozilla.org/apt/dists/mozilla/InRelease \
+                   "https://github.com/bbaranoff/osmo-egprs-web.git/info/refs?service=git-upload-pack" \
+                   "https://gitea.osmocom.org/sim-card/softsim.git/info/refs?service=git-upload-pack" \
+                   https://github.com/bbaranoff/sound_firmware_lenovo_legion_7/raw/refs/heads/main/TIAS2781RCA2.bin \
+                   https://www.quut.com/gsm/gsm-1.0.24.tar.gz; do
+            if joint "$u"; then echo "ok        $u"; else echo "::warning::injoignable (composant optionnel) : $u"; fi
+          done
+          exit "$ko"
+
+      # Les cles versionnees dans iso_modules/keys/ : echec si l'une n'a plus
+      # de cle de signature valide pour au moins 30 jours.
+      - name: Cles GPG des depots (expiration)
+        run: |
+          limite=$(( $(date +%s) + 30 * 86400 ))
+          ko=0
+          for k in iso_modules/keys/*.asc; do
+            exp=$(gpg --show-keys --with-colons --fixed-list-mode "$k" 2>/dev/null | awk -F: '
+              ($1 == "pub" || $1 == "sub") && $12 ~ /s/ && $2 !~ /[rei]/ { if ($7 == "") jamais = 1; else if ($7 > m) m = $7 }
+              END { if (jamais) print "jamais"; else if (m) print m; else print "aucune" }')
+            case "$exp" in
+              jamais) echo "ok        $k (sans expiration)" ;;
+              aucune) echo "::error::$k : aucune cle de signature valide"; ko=1 ;;
+              *) if [ "$exp" -lt "$limite" ]; then
+                   echo "::error::$k : la cle de signature expire le $(date -ud "@$exp" +%F) (moins de 30 jours)"; ko=1
+                 else echo "ok        $k (expire le $(date -ud "@$exp" +%F))"; fi ;;
+            esac
+          done
+          exit "$ko"
+
+      - name: shellcheck (niveau erreur)
+        run: |
+          command -v shellcheck >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y shellcheck; }
+          shellcheck --version | head -2
+          shellcheck -s bash -S error build-iso.sh iso_modules/*.sh iso_modules/80-chroot.d/*.sh .github/*.sh
+
+  build-iso:
+    needs: preflight
+    # [2026-09-13] noble, PAS jammy. L'ISO et le Dockerfile sont en 24.04
+    # (ISO_UBUNTU par defaut dans iso_modules/00-options.sh, FROM ubuntu:24.04),
+    # mais le runner etait en 22.04 : l'hote du build etait donc d'une suite
+    # differente de ce qu'il construit. Deux consequences concretes -
+    #   - le debootstrap de jammy ne connait pas « noble » : 40-rootfs.sh s'en
+    #     tire en liant le script gutsy, mais c'est un contournement ;
+    #   - packaging/osmo-deb.sh lit VERSION_CODENAME de l'HOTE pour nommer les
+    #     .deb : tout ce qui se compile cote hote sortait en « ~jammy », et un
+    #     .deb jammy n'est jamais pose sur un rootfs noble (osmo-deb.sh:43).
+    # Un runner noble aligne les trois.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: write
+      packages: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # L'EMPREINTE DU CONTEXTE. La meme commande que docker.yml (job `base`) :
+      # elle nomme l'image de base publiee sur GHCR, et elle sert de cle au
+      # cache .deb. Calculee ici, une seule fois, parce que les deux en ont
+      # besoin et qu'elles doivent parler de la meme chose.
+      - name: Empreinte du contexte
+        id: key
+        run: |
+          KEY=$(git ls-files -- Dockerfile packaging configs scripts services \
+                                helpers tools patches \
+                | sort | xargs sha256sum | sha256sum | cut -c1-16)
+          # [2026-12-04] LES TETES DE qosmo, c54x_exe, grgsm_exe ET DU FIRMWARE ENTRENT
+          # DANS L EMPREINTE (packaging/osmo-refs.sh). Elle ne dependait que des
+          # fichiers de ce depot : un commit dans qosmo ou c54x_exe ne la changeait
+          # pas, l image et le cache .deb d avant etaient repris tels quels. Les memes
+          # tetes sont exportees : elles sont les arguments de build du Dockerfile.
+          REFS="$(bash packaging/osmo-refs.sh)"
+          echo "$REFS" | tee -a "$GITHUB_ENV"
+          KEY=$( { echo "$KEY"; echo "$REFS"; } | sha256sum | cut -c1-16)
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+          echo "Empreinte du contexte : $KEY"
+
+      # Les trois ISO plus les images Docker intermediaires tiennent tout juste
+      # dans un runner : on fait la place avant, pas apres l'echec.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android \
+            /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/share/swift \
+            /usr/local/graalvm /usr/local/share/chromium \
+            /usr/local/lib/node_modules
+          sudo apt-get remove -y '^dotnet-.*' 'php.*' 'mongodb.*' \
+            'mysql.*' azure-cli google-cloud-cli 2>/dev/null || true
+          sudo apt-get autoremove -y
+          sudo apt-get clean
+          sudo docker image prune -af || true
+          df -h / /mnt
+
+      # [2026-09-13] Le job mourait en « exporting layers » sur exit 143 : pas
+      # une erreur de docker (il n'ecrit rien), un SIGTERM recu de l'exterieur -
+      # la partition / du runner arrivait a saturation et le runner lui-meme
+      # tombait. Trois gros consommateurs partageaient / :
+      #   /var/lib/docker    base ~11 Go, et on en construit QUATRE variantes
+      #   /var/tmp/iso-build-$$   le rootfs decompresse (build-iso.sh:33)
+      #   le workspace       les quatre .iso
+      # Le runner a un SECOND disque, /mnt, ~70 Go, inutilise. On y met le store
+      # docker : le rootfs et les ISO gardent / pour eux seuls.
+      - name: Docker data-root sur /mnt
+        run: |
+          if [ "$(stat -c %d /mnt 2>/dev/null)" = "$(stat -c %d /)" ]; then
+            echo "::warning::/mnt est sur la meme partition que / : deplacer docker n'y gagne aucune place ($(df -h --output=avail / | tail -1 | tr -d ' ') libres en tout)."
+          fi
+          sudo systemctl stop docker docker.socket containerd || true
+          # Deplacer, pas recopier : le store contient deja les images de base
+          # tirees par le runner. Si /mnt/docker existe (re-run sur le meme
+          # runner), on le garde plutot que d'ecraser un store valide.
+          [ -d /mnt/docker ] || sudo mv /var/lib/docker /mnt/docker
+          echo '{ "data-root": "/mnt/docker" }' | sudo tee /etc/docker/daemon.json
+          sudo systemctl start docker
+          docker info 2>/dev/null | grep -i 'docker root dir'
+          df -h / /mnt
+
+      # [2026-11-24] Run 45297118936 : « The hosted runner lost communication
+      # with the server » a 1h44, en plein build Docker. Le cache .deb etait
+      # vide (empreinte nouvelle) : qemu, la pile Osmocom, srsRAN et gnuradio
+      # compilaient EN PARALLELE (etapes BuildKit independantes), chacune en
+      # make -j$(nproc), sur un runner sans swap - la memoire s'epuise et
+      # l'agent du runner meurt avec le reste. 16 Go de swap sur le disque
+      # (113 Go libres) : plus lent quand ca deborde, mais ca ne tombe pas.
+      - name: Swap 16 Go
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /swapfile /mnt/swapfile
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile >/dev/null
+          sudo swapon /mnt/swapfile
+          # l'agent du runner ne doit pas etre la victime de l'OOM killer
+          for p in $(pgrep -f 'Runner.Listener|Runner.Worker'); do
+            echo -1000 | sudo tee /proc/$p/oom_score_adj >/dev/null || true
+          done
+          free -h
+
+      # Un exit 143 ne dit rien de ce qui manquait. Ce temoin ecrit disque et
+      # memoire toutes les 30 s dans un fichier relu en fin de job (if: always),
+      # y compris quand l'etape de build est tuee sans un mot.
+      - name: Temoin disque/memoire
+        run: |
+          nohup bash -c 'while true; do
+            printf "[%s] / %s  /mnt %s  mem %s\n" \
+              "$(date -u +%H:%M:%S)" \
+              "$(df -h --output=avail / | tail -1 | tr -d " ")" \
+              "$(df -h --output=avail /mnt | tail -1 | tr -d " ")" \
+              "$(free -m | awk "/^Mem:/{print \$3\"/\"\$2\" Mo\"} /^Swap:/{print \"swap \"\$3\" Mo\"}" | paste -sd" ")"
+            sleep 30
+          done' > "$RUNNER_TEMP/watchdog.log" 2>&1 &
+          echo "temoin demarre -> $RUNNER_TEMP/watchdog.log"
+
+      # ── Le cache .deb entre deux runs ───────────────────────────────────
+      # Ce que le Dockerfile compile (libosmocore, osmo-*, gnuradio, gr-gsm,
+      # QEMU, osmocom-bb, pmbootstrap...) sort en paquet .deb dans
+      # /var/cache/osmo-debs (packaging/osmo-deb.sh). build.sh recopie ce
+      # dossier dans .deb-cache/ AVANT le build - le Dockerfile le prend par
+      # `COPY .deb-cache/ /var/cache/osmo-debs/` - et y remet APRES les paquets
+      # que l'image vient de produire (debs_from_image). Sur l'hote c'est ce
+      # qui fait passer un rebuild de 1h23 a quelques minutes ; un runner,
+      # lui, repart vierge a chaque fois. On lui rend la memoire.
+      #
+      # Le dossier appartient a root (build.sh tourne sous sudo) : il faut le
+      # creer AVANT que actions/cache y ecrive, et le rendre au runner APRES
+      # le build pour que le post-step puisse le relire.
+      # SUR /mnt, PAS SUR /. Ce job est le seul des deux ou / est la partition
+      # serree : le rootfs decompresse, le squashfs et les quatre ISO y tiennent
+      # tout juste. Les 2-4 Go du cache .deb iraient s'ajouter a ca, alors que
+      # /mnt en a 68 de libres. build.sh, build-iso.sh et 50-injection-image.sh
+      # lisent tous OSMO_DEB_CACHE : il suffit de le leur dire.
+      # Repli sur / si le deplacement de docker plus haut a renonce a /mnt.
+      - name: Preparer le cache .deb
+        run: |
+          # Pas de repli conditionnel : `path:` du step suivant est statique,
+          # un chemin qui divergerait ici ne serait pas celui qu'on sauvegarde.
+          # /mnt existe sur tout runner heberge ; ailleurs, mkdir -p le cree sur
+          # / et on retombe simplement sur l'ancien comportement.
+          CACHE=/mnt/osmo-debs
+          sudo mkdir -p "$CACHE"
+          sudo chown -R "$(id -u):$(id -g)" "$CACHE"
+          echo "OSMO_DEB_CACHE=$CACHE" >> "$GITHUB_ENV"
+          echo "cache .deb : $CACHE"
+
+      - name: Cache .deb (osmo-deb)
+        uses: actions/cache@v5
+        with:
+          path: /mnt/osmo-debs
+          # CLE = L'EMPREINTE DU CONTEXTE, pas le numero du run.
+          # [2026-09-13] C'etait `${{ github.run_id }}`, donc une entree NEUVE a
+          # chaque passage. A 2-4 Go l'entree et 10 Go de quota par depot,
+          # l'eviction LRU detruisait le cache au bout de trois runs. Les .deb
+          # portent leur nom et leur version, osmo-deb.sh trie : le prefixe
+          # reprend la plus recente, et ce qui n'a pas bouge reste valable.
+          # [2026-09-14] LA GENERATION (-g2-) EXISTE POUR JETER UN CACHE DEVENU
+          # FAUX. `restore-keys` repeche la derniere entree du prefixe meme
+          # quand la cle exacte a change : un osmo-build-srsran compile en
+          # -march=native AVANT le 14/09 revenait donc a chaque run, passait le
+          # `osmo-deb install srsran`, et l ISO repartait avec un srsenb qui
+          # fait « Illegal instruction » ailleurs - jusqu a ce que le controle
+          # objdump de iso_modules/88-lte-pmos.sh l ecarte et recompile une
+          # heure, A CHAQUE FOIS. La version des .deb porte desormais son ISA
+          # (tools/osmo-lte-install.sh, srs_deb_version), ce qui empeche la
+          # confusion pour de bon ; ce marqueur coupe en plus le lien avec les
+          # entrees d avant. L INCREMENTER quand un cache doit etre abandonne.
+          key: osmo-debs-noble-g2-${{ steps.key.outputs.key }}
+          restore-keys: |
+            osmo-debs-noble-g2-
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # ── L'image de base vient de GHCR quand elle y est deja ───────────────
+      # Le workflow Docker (docker.yml) publie osmocom-nitb:base-<empreinte>,
+      # l'empreinte etant le SHA de tout ce que le Dockerfile prend dans le
+      # contexte. MEME COMMANDE ici, au caractere pres : si elle donne la meme
+      # valeur, l'image publiee correspond exactement a ce commit, et il n'y a
+      # aucune raison de recompiler 1h23 pour la refabriquer a l'identique.
+      # build-iso.sh la tague osmocom-nitb et la chaine continue sans rien
+      # savoir de sa provenance (--skip-build, iso_modules/21-docker-build.sh).
+      #
+      # Le pull se fait ICI, sous le compte runner qui porte les identifiants
+      # GHCR - build-iso.sh tourne sous sudo, et le ~/.docker de root n'en a
+      # pas. L'image etant alors locale, le module ne retire rien.
+      - name: Image de base (GHCR empreinte, puis GHCR latest)
+        run: |
+          if [ "${{ github.event.inputs.build_docker }}" = "true" ]; then
+            echo "ISO_DOCKER_SRC=--build-docker" >> "$GITHUB_ENV"
+            echo "::notice::--build-docker demande : l'image de base sera construite ici."
+            exit 0
+          fi
+          KEY='${{ steps.key.outputs.key }}'
+          REPO=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')
+          # [2026-12-02] ORDRE : l'image GHCR de l'empreinte d'abord (elle
+          # correspond exactement a ce commit), le dernier GHCR (:latest)
+          # ensuite, la compilation en dernier. Docker Hub (norf_gsm) n'est
+          # PLUS JAMAIS tire. L'image retenue est taguee osmocom-nitb.
+          LATEST="ghcr.io/${REPO}/osmocom-nitb:latest"
+          GHCR="ghcr.io/${REPO}/osmocom-nitb:base-${KEY}"
+          # [2026-12-04] « fast » : l'image --fast, publiee par docker-fast.yml
+          # sous SES noms (fast-<empreinte>, fast) - jamais base-* ni latest,
+          # qui sont compilees (pile dans /usr/local). Tiree avec fast coche,
+          # l'image compilee recevait les paquets OBS par-dessus dans le chroot :
+          # deux piles dans l'ISO v0.2-2-rc0, osmo-hlr mort sur libosmoabis.so.17.
+          # Empreinte : MEME COMMANDE que docker-fast.yml. Aucune des deux
+          # disponible : l'image est construite ici (build.sh --fast).
+          if [ "${{ github.event.inputs.fast }}" = "true" ]; then
+            KEY=$( { echo "$KEY"; grep -E '^FAST_(TAG|SUMS|OBS_SUMS)=' build.sh; } | sha256sum | cut -c1-16)
+            LATEST="ghcr.io/${REPO}/osmocom-nitb:fast"
+            GHCR="ghcr.io/${REPO}/osmocom-nitb:fast-${KEY}"
+          fi
+          REF=""
+          if docker manifest inspect "$GHCR" >/dev/null 2>&1 && docker pull "$GHCR"; then
+            REF="$GHCR"
+            echo "::notice::Base tiree de GHCR : $GHCR - celle de ce commit, pas de compilation."
+          elif docker pull "$LATEST"; then
+            REF="$LATEST"
+            echo "::warning::Pas de base GHCR pour l'empreinte $KEY : base tiree du dernier GHCR ($LATEST), qui ne suit pas forcement ce commit."
+          fi
+          if [ -n "$REF" ]; then
+            docker tag "$REF" osmocom-nitb
+            echo "ISO_DOCKER_SRC=--skip-build=$REF" >> "$GITHUB_ENV"
+            # Les .deb de l'image rejoignent le cache de l'hote : c'est la que
+            # 50-injection-image.sh va les chercher pour poser la pile dans le
+            # rootfs (il sait retomber sur l'image, mais un dpkg vaut mieux
+            # qu'un docker cp integral).
+            mkdir -p /tmp/debs-out
+            cid=$(docker create "$REF" /bin/true)
+            docker cp "$cid:/var/cache/osmo-debs/." /tmp/debs-out/ 2>/dev/null || true
+            docker rm "$cid" >/dev/null
+            cp -f /tmp/debs-out/osmo-build-*.deb "$OSMO_DEB_CACHE/" 2>/dev/null || true
+            rm -rf /tmp/debs-out
+            echo "cache .deb : $(find "$OSMO_DEB_CACHE" -name 'osmo-build-*.deb' | wc -l) paquets"
+          else
+            # --build-docker EXPLICITE, et pas une chaine vide. [2026-09-14]
+            # Ni l'empreinte ni le :latest de GHCR ne repondent : la seule
+            # reponse juste est de compiler.
+            echo "ISO_DOCKER_SRC=--build-docker" >> "$GITHUB_ENV"
+            echo "::notice::Ni base GHCR pour l'empreinte $KEY ni GHCR :latest - construction locale."
+          fi
+          df -h / /mnt
+
+      # Les paquets hote (squashfs-tools, xorriso, grub*, mtools, debootstrap...)
+      # sont installes par build-iso.sh lui-meme.
+
+      # Le hub d'abord : il ne depend ni de build.sh ni de l'image osmocom-run,
+      # donc un echec de son cote se voit en minutes plutot qu'en heures.
+      # --all : interstp + operator + operator-lite + operator-desktop en UNE
+      # passe. build-iso.sh greffe lite et desktop sur l'image osmocom-run que la
+      # passe operateur vient de produire, et retire --no-cache pour ces passes
+      # greffees : inutile de separer en plusieurs etapes. On rend le cache buildx
+      # avant - QUATRE ISO plus les images intermediaires, le disque du runner
+      # decide si le job passe.
+      - name: Build ISOs
+        run: |
+          # Temoin EN DIRECT dans ce journal : le fichier relu par l'etape
+          # if: always() disparait avec le runner quand il tombe (exit 143) ;
+          # le journal d'etape, lui, est envoye au fil de l'eau et garde les
+          # dernieres mesures avant la mort.
+          tail -n0 -F "$RUNNER_TEMP/watchdog.log" 2>/dev/null | sed -u 's/^/[temoin] /' &
+          TEMOIN=$!; trap 'kill $TEMOIN 2>/dev/null || true' EXIT
+          chmod +x build-iso.sh
+          df -h /
+          # ── QUELLES IMAGES ────────────────────────────────────────────
+          # Sur un push de tag les entrees de workflow_dispatch sont VIDES :
+          # le defaut reste "all", c'est-a-dire le comportement d'avant ce
+          # choix. Les autres modes servent a reprendre UNE image sans
+          # repayer les trois autres - un theme plymouth a revoir, un
+          # installeur a retester, le hub qui sort en minutes.
+          #
+          # CE QUE COUTE UN MODE SEUL : hors "all", build-iso.sh n'a pas de
+          # rootfs frere a reprendre (le greffage lite/desktop sur le rootfs
+          # de la normale n'existe que dans la passe --all). Chaque image
+          # refait donc son rootfs de zero. Pour les quatre, "all" reste
+          # nettement moins cher que quatre runs.
+          case "${{ github.event.inputs.mode }}" in
+            ""|all)  ISO_ARGS="--all" ;;
+            stp)     ISO_ARGS="--role=interstp" ;;
+            base)    ISO_ARGS="--role=operator --output=osmo-operator.iso" ;;
+            lite)    ISO_ARGS="--role=operator --lite --output=osmo-operator-lite.iso" ;;
+            desktop) ISO_ARGS="--role=operator --desktop --output=osmo-operator-desktop.iso" ;;
+            *) echo "::error::mode inconnu : ${{ github.event.inputs.mode }}"; exit 2 ;;
+          esac
+          echo "::notice::mode ${{ github.event.inputs.mode || 'all' }} -> build-iso.sh $ISO_ARGS"
+          # [2026-09-13] DEFAUT INVERSE. C'etait NO_CACHE="--no-cache" avec un
+          # repli sur "" quand l'entree valait "false" - mais sur un push les
+          # entrees de workflow_dispatch sont VIDES, jamais "false" : chaque
+          # push forcait donc --no-cache, donc OSMO_DEB_REFRESH=1, donc les 51
+          # RUN de compilation refaits integralement. 1h23 a chaque fois, pour
+          # des sources qui n'avaient pas bouge. Le plein rebuild reste
+          # accessible, mais il se demande.
+          NO_CACHE=""
+          [ "${{ github.event.inputs.no_cache }}" = "true" ] && NO_CACHE="--no-cache"
+          # L'image de la VM postmarketOS (qemu-amd64.img.zst, 1,7 Go) n'existe
+          # pas sur un runner : 88-lte-pmos.sh la telecharge depuis l'asset de
+          # Release quand on lui donne l'URL. [2026-10-09] Elle n'est embarquee
+          # que dans l'ISO desktop (88-lte-pmos.sh gate sur ISO_DESKTOP), pas
+          # dans interstp, operator ni lite. Sans elle, le premier clic sur le
+          # telephone fait un "pmbootstrap install" complet.
+          # sudo env ... : sur un runner, sudoers est en env_reset sans SETENV,
+          # « sudo -E » et « sudo VAR=x » peuvent etre refuses ; env(1) lance en
+          # root, lui, passe toujours.
+          # [2026-12-02] pmos_xfce : la SECONDE image, le bureau XFCE (entree
+          # GRUB « mode utilisateur : bureau XFCE », « osmo-pmos-qemu bureau »).
+          # Vide = pas embarquee : cette entree l installera alors sur la
+          # machine a son premier demarrage (long, reseau).
+          sudo env OSMO_PMOS_IMAGE_URL="$OSMO_PMOS_IMAGE_URL" \
+                   OSMO_PMOS_IMAGE_URL_XFCE="$OSMO_PMOS_IMAGE_URL_XFCE" \
+                   OSMO_HOST_DOCKER="$OSMO_HOST_DOCKER" \
+                   OSMO_DEB_CACHE="$OSMO_DEB_CACHE" \
+                   OSMO_BUILD_FAST="$OSMO_BUILD_FAST" \
+               ./build-iso.sh $NO_CACHE $ISO_DOCKER_SRC --kb=us $ISO_ARGS
+          # `|| true` : hors mode "all" les autres .iso n'existent pas, et un
+          # ls qui ne trouve pas un de ses arguments sort en statut 2 - le
+          # shell des steps tourne avec -e, la derniere commande decide.
+          ls -lh ./*.iso 2>/dev/null || true
+          df -h /
+        env:
+          OSMO_BUILD_FAST: ${{ github.event.inputs.fast == 'true' && '1' || '0' }}
+          OSMO_PMOS_IMAGE_URL_XFCE: ${{ github.event.inputs.pmos_xfce == 'true' && (vars.PMOS_IMAGE_URL_XFCE || 'https://github.com/bbaranoff/osmo-operator/releases/download/pmos-image/qemu-amd64-xfce4.img.zst') || '' }}
+          OSMO_PMOS_IMAGE_URL: ${{ github.event.inputs.pmos_image == 'true' && (vars.PMOS_IMAGE_URL || 'https://github.com/bbaranoff/osmo-operator/releases/download/pmos-image/qemu-amd64.img.zst') || '' }}
+          # Le runner a deja docker, compose v2 et buildx (paquets moby-*), et
+          # docker.io entre en conflit avec eux : apt repond « pkgProblemResolver
+          # generated breaks » et build.sh s'arretait la. Rien a installer ici.
+          OSMO_HOST_DOCKER: "0"
+
+      # build.sh a tourne sous sudo : les .deb qu'il vient de deposer sont a
+      # root, et le post-step d'actions/cache tourne en runner. Sans ce chown,
+      # la sauvegarde du cache echoue en silence et le run suivant recompile.
+      - name: Rendre le cache .deb au runner
+        if: always()
+        run: |
+          CACHE="${OSMO_DEB_CACHE:-/var/cache/osmo-debs}"
+          sudo chown -R "$(id -u):$(id -g)" "$CACHE" 2>/dev/null || true
+          echo "$(find "$CACHE" -name 'osmo-build-*.deb' | wc -l) paquets, $(du -sh "$CACHE" | cut -f1)"
+
+      # Journaux du chroot (un par fragment de iso_modules/80-chroot.d/) et etat
+      # des composants (status.json), par image, poses par 80-chroot.sh dans
+      # osmo-build-logs/<image>/. Publies a chaque run : c'est surtout quand le
+      # build echoue qu'on en a besoin. Les composants optionnels absents vont
+      # aussi dans le resume du job.
+      - name: Journaux du chroot
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: osmo-build-logs
+          path: osmo-build-logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Composants optionnels absents (resume)
+        if: always()
+        run: |
+          [ -d osmo-build-logs ] || exit 0
+          python3 .github/composants-notes.py osmo-build-logs | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Apres le build, tue ou non : les dernieres mesures avant la fin.
+      - name: Temoin - dernieres mesures
+        if: always()
+        run: tail -40 "$RUNNER_TEMP/watchdog.log" 2>/dev/null || echo "(pas de temoin)"
+
+      - name: Checksums
+        run: |
+          # Aucune image n'est tenue pour acquise : avec --role=... une seule
+          # est produite, et nommer les trois autres ferait echouer sha256sum.
+          ISOS=""
+          for iso in interstp.iso osmo-operator.iso \
+                     osmo-operator-lite.iso osmo-operator-desktop.iso; do
+              [ -f "$iso" ] && ISOS="$ISOS $iso"
+          done
+          [ -n "$ISOS" ] || { echo "::error::aucune ISO produite"; exit 1; }
+          sha256sum $ISOS > SHA256SUMS
+          md5sum    $ISOS > MD5SUMS
+          cat SHA256SUMS
+
+      # ── Test de demarrage : chaque ISO, dans QEMU, sans ecran ─────────────
+      # Noyau et initrd de l'ISO, l'ISO en CD-ROM : live-boot monte le vrai
+      # squashfs, et on attend systemd (multi-user/graphical) ou l'invite de
+      # connexion sur la console serie (.github/iso-smoke-test.sh, 5 min par
+      # image avec KVM). Un echec arrete le job AVANT decoupe, artefacts et
+      # release : rien n'est publie. Desactivable au lancement (smoke_test).
+      - name: Test de demarrage (QEMU)
+        if: github.event.inputs.smoke_test != 'false'
+        run: |
+          # KVM pour le compte du runner (sinon emulation, trois fois plus lent).
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || true
+          if ! command -v qemu-system-x86_64 >/dev/null || ! command -v xorriso >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso
+          fi
+          ISOS=()
+          for iso in interstp.iso osmo-operator.iso osmo-operator-lite.iso osmo-operator-desktop.iso; do
+            [ -f "$iso" ] && ISOS+=("$iso")
+          done
+          OSMO_SMOKE_LOGS=smoke-logs bash .github/iso-smoke-test.sh "${ISOS[@]}"
+
+      - name: Journaux du test de demarrage
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: smoke-logs
+          path: smoke-logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # Une Release GitHub refuse tout fichier de plus de 2 Gio. On ne decoupe
+      # QUE ce qui depasse : decouper une image de 1,3 Go obligerait a la
+      # recombiner pour rien. Les sommes ci-dessus portent sur les ISO ENTIERES,
+      # elles restent donc verifiables apres recombinaison.
+      - name: Split ISOs over 2 GiB
+        run: |
+          LIMIT=$((2 * 1024 * 1024 * 1024))
+          for iso in interstp.iso osmo-operator.iso osmo-operator-lite.iso osmo-operator-desktop.iso; do
+            [ -f "$iso" ] || continue
+            size=$(stat -c%s "$iso")
+            if [ "$size" -gt "$LIMIT" ]; then
+              echo "$iso : $size octets > 2 Gio -> decoupe"
+              split -b 1900M -d -a 2 "$iso" "${iso}.part-"
+              sha256sum "${iso}".part-* >> PARTS.sha256
+              rm -f "$iso"          # seules les parties sont publiees
+            else
+              echo "$iso : $size octets -> publie tel quel"
+            fi
+          done
+          touch PARTS.sha256
+          ls -lh ./*.iso ./*.iso.part-* 2>/dev/null || true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: osmo_egprs-iso
+          path: |
+            interstp.iso*
+            osmo-operator.iso*
+            osmo-operator-lite.iso*
+            osmo-operator-desktop.iso*
+            SHA256SUMS
+            MD5SUMS
+          retention-days: 14
+          compression-level: 0
+
+      # [2026-11-24] La release est partagee avec build-arm.yml : ce workflow
+      # n'ecrit que la section « iso » du texte (.github/release-notes.md), le
+      # titre est commun (« Osmo-Operator TAG »). Creee en brouillon si elle
+      # n'existe pas encore ; publiee par la derniere etape. Plus de softprops :
+      # son « body » remplacait le texte entier, section arm64 comprise.
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && github.event.inputs.release == 'true')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.version || 'v0.2-2' }}
+        run: |
+          # Le texte commun, plus la liste des composants optionnels absents
+          # de ce build (vide si tout est la).
+          cp .github/release-notes.md "$RUNNER_TEMP/notes-iso.md"
+          [ -d osmo-build-logs ] && python3 .github/composants-notes.py osmo-build-logs >> "$RUNNER_TEMP/notes-iso.md"
+          bash .github/release-section.sh "$TAG" iso "$RUNNER_TEMP/notes-iso.md"
+
+      # [2026-11-26] Les sommes de CE build fusionnees avec celles deja
+      # publiees (un build « desktop » seul ecrasait SHA256SUMS : la v0.2 n
+      # avait plus que la somme de la desktop), et les fichiers perimes d une
+      # ISO refaite (entiere <-> morceaux) retires de la release.
+      - name: Sommes fusionnees avec la release
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && github.event.inputs.release == 'true')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.version || 'v0.2-2' }}
+        run: bash .github/sommes-release.sh "$TAG"
+
+      # [2026-10-09] softprops envoyait tous les fichiers en parallele ; les
+      # parties de 1 a 1,7 Go coupaient avec « Upload body timed out due to
+      # inactivity ». Ici : un fichier a la fois, relances sur echec.
+      - name: Upload release assets (one by one, retried)
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && github.event.inputs.release == 'true')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.version || 'v0.2-2' }}
+        run: |
+          set -u
+          shopt -s nullglob
+          files=(interstp.iso* osmo-operator.iso* osmo-operator-lite.iso* osmo-operator-desktop.iso* SHA256SUMS MD5SUMS PARTS.sha256)
+          for f in "${files[@]}"; do
+            [ -f "$f" ] || { echo "absent: $f"; continue; }
+            ok=0
+            for attempt in 1 2 3 4 5; do
+              echo "== $f (tentative $attempt)"
+              if gh release upload "$TAG" "$f" --clobber; then ok=1; break; fi
+              sleep $((attempt * 20))
+            done
+            [ "$ok" = 1 ] || { echo "ECHEC definitif : $f"; exit 1; }
+          done
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && github.event.inputs.release == 'true')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.version || 'v0.2-2' }}
+          PRE: ${{ contains(github.ref_name, '-rc') || contains(github.event.inputs.version, '-rc') }}
+        run: |
+          gh release edit "$TAG" --draft=false --prerelease="$PRE"
