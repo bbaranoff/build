@@ -1,0 +1,7 @@
+.git
+legacy
+dist
+output/src
+output/images
+output/logs
+output/kconfig

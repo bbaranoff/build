@@ -17,4 +17,4 @@ override_dh_fixperms:
 
 override_dh_auto_install:
 	install -d $(DEST)
-	tar --exclude=./debian --exclude=./dist --exclude=./.git --exclude=./.gitignore --exclude=./Makefile.deb -cf - . | tar -C $(DEST) -xf -
+	tar --exclude=./debian --exclude=./dist --exclude=./.git --exclude=./output --exclude=./.config --exclude=./.gitignore --exclude=./Makefile.deb -cf - . | tar -C $(DEST) -xf -

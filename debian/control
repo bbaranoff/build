@@ -9,7 +9,8 @@ Rules-Requires-Root: no
 
 Package: osmo-banc-build
 Architecture: all
-Depends: ${misc:Depends}, bash, python3
-Description: GSM bench module build: the ways to build the bench: ISO, Docker, Armbian, Kconfig, native install
+Depends: ${misc:Depends}, bash, python3, ca-certificates, software-properties-common
+Recommends: git, dpkg-dev, debhelper, docker.io | docker-ce
+Description: GSM bench module build: build the bench, one module = one .deb: the PPA first, the sources as a rescue
  A logical module of the GSM bench, taken out of osmo-operator. Its files are
  installed as they are into /opt/GSM/build.
