@@ -12,8 +12,10 @@ cible_iso() {
         command -v "$t" >/dev/null || mourir "outil manquant : $t (apt install debootstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin mtools)"
     done
     r="$SORTIE/iso/rootfs"; iso="$SORTIE/iso/arbre"; mkdir -p "$SORTIE/images" "$SORTIE/logs" "$SORTIE/debs"
-    _iso_demonter() { for d in dev/pts dev proc sys; do mountpoint -q "$r/$d" && umount -l "$r/$d"; done; return 0; }
-    trap _iso_demonter EXIT
+    # [2026-12-11] the path is GIVEN to the trap: it runs on exit, after this function has returned,
+    # when the local r no longer exists (set -u: « r : variable sans liaison », nothing unmounted)
+    _iso_demonter() { local x; for x in dev/pts dev proc sys; do mountpoint -q "$1/$x" && umount -l "$1/$x"; done; return 0; }
+    trap "_iso_demonter '$r'" EXIT
 
     etape "iso : systeme de base (debootstrap $SERIE)"
     [ -x "$r/usr/bin/apt-get" ] || debootstrap --arch=amd64 "$SERIE" "$r" "$miroir" >"$SORTIE/logs/iso-debootstrap.log" 2>&1 \
@@ -38,7 +40,7 @@ cible_iso() {
     cp "$r"/var/tmp/osmo-banc/debs/*+local*.deb "$SORTIE/debs/" 2>/dev/null || true      # kept for the next run
     mkdir -p "$SORTIE/logs/iso-modules"; cp -r "$r/var/tmp/osmo-banc/logs/." "$SORTIE/logs/iso-modules/" 2>/dev/null || true
     rm -rf "$r/var/tmp/osmo-banc"
-    [ "$rc" = 0 ] || { _iso_demonter; mourir "des modules n'ont pas pu etre installes dans l'ISO ($SORTIE/logs/iso-modules/bilan.txt)"; }
+    [ "$rc" = 0 ] || { _iso_demonter "$r"; mourir "des modules n'ont pas pu etre installes dans l'ISO ($SORTIE/logs/iso-modules/bilan.txt)"; }
 
     etape "iso : le demarrage, theme Plymouth « operator » (module desktop)"
     # rendered by this machine (Pillow, numpy), installed in the chroot: the desktop module's copy in the
@@ -55,7 +57,7 @@ cible_iso() {
         dire "plymouth : module desktop introuvable, le theme d'Ubuntu reste"
     fi
     chroot "$r" apt-get clean
-    _iso_demonter
+    _iso_demonter "$r"
     [ "$rc" = 0 ] || mourir "des modules n'ont pas pu etre installes dans l'ISO ($SORTIE/logs/iso-modules/bilan.txt)"
 
     etape "iso : squashfs, GRUB, image"
