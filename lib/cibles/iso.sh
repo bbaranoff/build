@@ -3,6 +3,7 @@
 # chroot (the same modules, the same rule: the .deb, the sources as a rescue), casper, squashfs, GRUB.
 #   ISO_MIRROIR=http://archive.ubuntu.com/ubuntu   ISO_PAQUETS="..." (added to the live system)
 #   ISO_NOM=osmo-banc
+# The boot: Plymouth's « operator » theme (the desktop module's tools/plymouth-operator-install.sh).
 # NOT RUN YET on a machine (2026-12-09): written from the steps of legacy/build-iso.sh, to be tried.
 cible_iso() {
     root_requis "CIBLE=iso"
@@ -24,7 +25,7 @@ cible_iso() {
 
     etape "iso : noyau, casper, de quoi ajouter le PPA"
     chroot "$r" env DEBIAN_FRONTEND=noninteractive sh -c "apt-get update -q && apt-get install -y -q \
-        linux-image-generic casper systemd-sysv sudo network-manager ca-certificates curl gnupg software-properties-common ${ISO_PAQUETS:-}" \
+        linux-image-generic casper systemd-sysv plymouth plymouth-label sudo network-manager ca-certificates curl gnupg software-properties-common ${ISO_PAQUETS:-}" \
         >"$SORTIE/logs/iso-base.log" 2>&1 || mourir "paquets de base de l'ISO en echec ($SORTIE/logs/iso-base.log)"
 
     etape "iso : les modules, dans le chroot (compile.sh CIBLE=natif)"
@@ -36,7 +37,24 @@ cible_iso() {
         "PROFIL=$PROFIL" "MODULES=$MODULES" "MODE=$MODE" "PPA_ID=$PPA_ID" "DEPOTS_URL=$DEPOTS_URL" || rc=1
     cp "$r"/var/tmp/osmo-banc/debs/*+local*.deb "$SORTIE/debs/" 2>/dev/null || true      # kept for the next run
     mkdir -p "$SORTIE/logs/iso-modules"; cp -r "$r/var/tmp/osmo-banc/logs/." "$SORTIE/logs/iso-modules/" 2>/dev/null || true
-    rm -rf "$r/var/tmp/osmo-banc"; chroot "$r" apt-get clean
+    rm -rf "$r/var/tmp/osmo-banc"
+    [ "$rc" = 0 ] || { _iso_demonter; mourir "des modules n'ont pas pu etre installes dans l'ISO ($SORTIE/logs/iso-modules/bilan.txt)"; }
+
+    etape "iso : le demarrage, theme Plymouth « operator » (module desktop)"
+    # rendered by this machine (Pillow, numpy), installed in the chroot: the desktop module's copy in the
+    # image when a profile brought it, else its repository
+    local bureau="$r/opt/GSM/desktop"
+    if [ ! -x "$bureau/tools/plymouth-operator-install.sh" ]; then
+        bureau="$SORTIE/iso/desktop"; rm -rf "$bureau"
+        git clone -q --depth 1 "${DEPOTS_URL:-https://github.com/bbaranoff}/desktop" "$bureau" || bureau=""
+    fi
+    if [ -n "$bureau" ] && [ -x "$bureau/tools/plymouth-operator-install.sh" ]; then
+        "$bureau/tools/plymouth-operator-install.sh" --root "$r" >"$SORTIE/logs/iso-plymouth.log" 2>&1 \
+            && dire "plymouth : operator" || dire "plymouth : theme operator non installe ($SORTIE/logs/iso-plymouth.log), celui d'Ubuntu reste"
+    else
+        dire "plymouth : module desktop introuvable, le theme d'Ubuntu reste"
+    fi
+    chroot "$r" apt-get clean
     _iso_demonter
     [ "$rc" = 0 ] || mourir "des modules n'ont pas pu etre installes dans l'ISO ($SORTIE/logs/iso-modules/bilan.txt)"
 
@@ -47,7 +65,7 @@ cible_iso() {
     mksquashfs "$r" "$iso/casper/filesystem.squashfs" -noappend -comp xz -e boot >"$SORTIE/logs/iso-squashfs.log" 2>&1 || mourir "mksquashfs en echec"
     cat > "$iso/boot/grub/grub.cfg" <<GRUB
 set timeout=5
-menuentry "Banc GSM ($PROFIL) - live" { linux /casper/vmlinuz boot=casper quiet ---
+menuentry "Banc GSM ($PROFIL) - live" { linux /casper/vmlinuz boot=casper quiet splash ---
  initrd /casper/initrd }
 GRUB
     local f; f="$SORTIE/images/$nom-$PROFIL-$(date +%Y%m%d).iso"
