@@ -3,7 +3,8 @@
 # chroot (the same modules, the same rule: the .deb, the sources as a rescue), casper, squashfs, GRUB.
 #   ISO_MIRROIR=http://archive.ubuntu.com/ubuntu   ISO_PAQUETS="..." (added to the live system)
 #   ISO_NOM=osmo-banc
-# The boot: Plymouth's « operator » theme (the desktop module's tools/plymouth-operator-install.sh).
+# The boot: Plymouth's « operator » theme (package osmo-banc-desktop). The installer: osmo-banc-calamares
+# (its osmo-install, the box « Machine securisee » : osmo-banc-security), when MODULES brings them.
 # NOT RUN YET on a machine (2026-12-09): written from the steps of legacy/build-iso.sh, to be tried.
 cible_iso() {
     root_requis "CIBLE=iso"
@@ -42,29 +43,32 @@ cible_iso() {
     rm -rf "$r/var/tmp/osmo-banc"
     [ "$rc" = 0 ] || { _iso_demonter "$r"; mourir "des modules n'ont pas pu etre installes dans l'ISO ($SORTIE/logs/iso-modules/bilan.txt)"; }
 
-    etape "iso : le demarrage, theme Plymouth « operator » (module desktop)"
-    # rendered by this machine (Pillow, numpy), installed in the chroot: the desktop module's copy in the
-    # image when a profile brought it, else its repository
-    local bureau="$r/opt/GSM/desktop"
-    if [ ! -x "$bureau/tools/plymouth-operator-install.sh" ]; then
-        bureau="$SORTIE/iso/desktop"; rm -rf "$bureau"
-        git clone -q --depth 1 "${DEPOTS_URL:-https://github.com/bbaranoff}/desktop" "$bureau" || bureau=""
-    fi
-    if [ -n "$bureau" ] && [ -x "$bureau/tools/plymouth-operator-install.sh" ]; then
-        "$bureau/tools/plymouth-operator-install.sh" --root "$r" >"$SORTIE/logs/iso-plymouth.log" 2>&1 \
-            && dire "plymouth : operator" || dire "plymouth : theme operator non installe ($SORTIE/logs/iso-plymouth.log), celui d'Ubuntu reste"
+    etape "iso : le demarrage, theme Plymouth « operator »"
+    # [2026-12-12] the package osmo-banc-desktop makes it the default (its postinst); the desktop
+    # module's script only when the profile did not bring that package
+    if chroot "$r" dpkg -s osmo-banc-desktop >/dev/null 2>&1; then
+        dire "plymouth : operator (paquet osmo-banc-desktop)"
     else
-        dire "plymouth : module desktop introuvable, le theme d'Ubuntu reste"
+        local bureau="$SORTIE/iso/desktop"; rm -rf "$bureau"
+        git clone -q --depth 1 "${DEPOTS_URL:-https://github.com/bbaranoff}/desktop" "$bureau" || bureau=""
+        if [ -n "$bureau" ] && [ -x "$bureau/tools/plymouth-operator-install.sh" ]; then
+            "$bureau/tools/plymouth-operator-install.sh" --root "$r" >"$SORTIE/logs/iso-plymouth.log" 2>&1 \
+                && dire "plymouth : operator" || dire "plymouth : theme operator non installe ($SORTIE/logs/iso-plymouth.log), celui d'Ubuntu reste"
+        else
+            dire "plymouth : module desktop introuvable, le theme d'Ubuntu reste"
+        fi
     fi
     chroot "$r" apt-get clean
     _iso_demonter "$r"
     [ "$rc" = 0 ] || mourir "des modules n'ont pas pu etre installes dans l'ISO ($SORTIE/logs/iso-modules/bilan.txt)"
 
     etape "iso : squashfs, GRUB, image"
+    # /boot stays in the squashfs: Calamares (osmo-banc-calamares) unpacks it onto the disk, the
+    # installed system needs its kernel and initrd
     rm -rf "$iso"; mkdir -p "$iso/casper" "$iso/boot/grub"
     cp "$(ls -1 "$r"/boot/vmlinuz-* | sort -V | tail -1)" "$iso/casper/vmlinuz"
     cp "$(ls -1 "$r"/boot/initrd.img-* | sort -V | tail -1)" "$iso/casper/initrd"
-    mksquashfs "$r" "$iso/casper/filesystem.squashfs" -noappend -comp xz -e boot >"$SORTIE/logs/iso-squashfs.log" 2>&1 || mourir "mksquashfs en echec"
+    mksquashfs "$r" "$iso/casper/filesystem.squashfs" -noappend -comp xz >"$SORTIE/logs/iso-squashfs.log" 2>&1 || mourir "mksquashfs en echec"
     cat > "$iso/boot/grub/grub.cfg" <<GRUB
 set timeout=5
 menuentry "Banc GSM ($PROFIL) - live" { linux /casper/vmlinuz boot=casper quiet splash ---
